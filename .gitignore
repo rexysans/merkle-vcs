@@ -1,0 +1,5 @@
+.jit/
+build/
+*.out
+a.out
+jit

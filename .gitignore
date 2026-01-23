@@ -3,3 +3,4 @@ build/
 *.out
 a.out
 jit
+.jitignore

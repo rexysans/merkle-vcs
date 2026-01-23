@@ -9,6 +9,7 @@
 #include "../../core/get_log.h"
 #include "../../core/oneline_log.h"
 #include "../../core/checkout.h"
+#include "../../core/status.h"
 
 int main(int argc, char *argv[])
 {
@@ -155,10 +156,15 @@ int main(int argc, char *argv[])
             else
             {
                 std::string hash = argv[2];
-              
+
                 jit_checkout(hash);
                 return 0;
             }
+        }
+        else if (cmd == "status")
+        {
+            checkStatus();
+            return 0;
         }
 
         else

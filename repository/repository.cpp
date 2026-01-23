@@ -256,10 +256,36 @@ std::string get_git_mode(const std::string &path)
     return "100644";
 }
 
+std::set<std::string> loadJitIgnore()
+{
+    std::set<std::string> ignores;
+    std::ifstream file(".jitignore");
+
+    if (!file)
+        return ignores;
+
+    std::string line;
+    while (std::getline(file, line))
+    {
+        if (line.empty())
+            continue;
+        ignores.insert(line);
+    }
+
+    return ignores;
+}
+
 bool addFile(const std::string &filePath)
 {
     try
     {
+        if (filePath.rfind(".jit", 0) == 0 ||
+            filePath.rfind(".git", 0) == 0)
+        {
+            std::cerr << "fatal: cannot add internal repository files\n";
+            return false;
+        }
+
         if (!std::filesystem::exists(filePath))
         {
             std::cerr << "File not found\n";
@@ -270,6 +296,15 @@ bool addFile(const std::string &filePath)
         {
             std::cout << "Error" << std::endl;
             return false;
+        }
+        auto ignores = loadJitIgnore();
+        for (auto &rule : ignores)
+        {
+            if (filePath.rfind(rule, 0) == 0)
+            {
+                std::cerr << "ignored: " << filePath << "\n";
+                return false;
+            }
         }
 
         std::filesystem::path actualFilePath = filePath;
@@ -287,6 +322,7 @@ bool addFile(const std::string &filePath)
             std::string line;
             while (std::getline(indexIn, line))
             {
+
                 if (!line.empty())
                     entries.push_back(line);
             }
@@ -634,9 +670,13 @@ bool commitTree(std::string treeHash, std::string message)
         if (!parentHash.empty())
             content += "parent " + parentHash + "\n";
 
+        time_t now = time(nullptr);
+        std::string timestamp = std::to_string(now);
+
         content +=
-            "author You <you@jit> 0 +0000\n"
-            "committer You <you@jit> 0 +0000\n\n" +
+            "author You <you@jit> " + timestamp + " +0530\n"
+                                                  "committer You <you@jit> " +
+            timestamp + " +0530\n\n" +
             message + "\n";
 
         std::string header = "commit " + std::to_string(content.size());
@@ -677,7 +717,6 @@ bool commitTree(std::string treeHash, std::string message)
 
 bool getLog()
 {
-
     try
     {
         std::ifstream f(".jit/refs/heads/master");
@@ -701,15 +740,16 @@ bool getLog()
             std::vector<uint8_t> decompressedData = decompress_buffer(data);
 
             auto it = std::find(decompressedData.begin(), decompressedData.end(), '\0');
-
             std::string body(it + 1, decompressedData.end());
+
             size_t sep = body.find("\n\n");
             if (sep == std::string::npos)
                 throw std::runtime_error("Invalid commit format");
 
             std::string headers = body.substr(0, sep);
             std::string message = body.substr(sep + 2);
-            std::string tree, parent, author;
+
+            std::string tree, parent, authorLine;
 
             std::istringstream iss(headers);
             std::string line;
@@ -721,12 +761,36 @@ bool getLog()
                 else if (line.rfind("parent ", 0) == 0)
                     parent = line.substr(7);
                 else if (line.rfind("author ", 0) == 0)
-                    author = line.substr(7);
+                    authorLine = line.substr(7);
             }
 
+            // authorLine = "You <you@jit> 1705934321 +0530"
+
+            // Split from the END (important)
+            size_t lastSpace = authorLine.find_last_of(' ');
+            size_t secondLast = authorLine.find_last_of(' ', lastSpace - 1);
+
+            std::string nameEmail = authorLine.substr(0, secondLast);
+            std::string timestampStr = authorLine.substr(
+                secondLast + 1,
+                lastSpace - secondLast - 1);
+
+            time_t ts = std::stol(timestampStr);
+            std::string date = ctime(&ts);
+            date.pop_back(); // remove newline
+            std::istringstream msgStream(message);
+            std::string msgLine;
+
             std::cout << "commit " << hash << "\n";
-            std::cout << "Author: " << author << "\n\n";
-            std::cout << "    " << message << "\n\n";
+            std::cout << "Author: " << nameEmail << "\n";
+            std::cout << "Date:   " << date << "\n\n";
+
+            while (std::getline(msgStream, msgLine))
+            {
+                std::cout << "    " << msgLine << "\n";
+            }
+            std::cout << "\n";
+
             hash = parent;
         }
         return true;
@@ -1007,9 +1071,182 @@ bool checkout_jit(std::string commit_hash)
 {
     try
     {
+        clear_working_directory();
         std::string tree_hash = get_tree_from_commit(commit_hash);
         materialize_tree(tree_hash, ".");
         return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+std::string returnCommitHash()
+{
+
+    std::ifstream headFile(".jit/HEAD");
+    if (!headFile.is_open())
+        throw std::runtime_error("Cannot open .jit/HEAD");
+
+    std::string token, refPath;
+    headFile >> token >> refPath;
+
+    // Example: "refs/heads/main"
+
+    std::ifstream refFile(".jit/" + refPath);
+    if (!refFile.is_open())
+        throw std::runtime_error("Cannot open ref file");
+
+    std::string commitHash;
+    refFile >> commitHash;
+
+    return commitHash;
+}
+
+std::string readObject(std::string hash)
+{
+    // 1. Construct the path (e.g., .jit/objects/ab/1234...)
+    std::filesystem::path objPath = ".jit/objects/" + hash.substr(0, 2) + "/" + hash.substr(2);
+
+    // 2. Check if file exists
+    if (!std::filesystem::exists(objPath))
+    {
+        std::cerr << "Error: Object " << hash << " not found." << std::endl;
+        return "";
+    }
+
+    // 3. Open the file in binary mode
+    std::ifstream file(objPath, std::ios::binary);
+    if (!file)
+    {
+        throw std::runtime_error("Cannot open object file: " + objPath.string());
+    }
+
+    // 4. Read the file into a buffer
+    std::vector<uint8_t> compressedData(
+        (std::istreambuf_iterator<char>(file)),
+        std::istreambuf_iterator<char>());
+
+    // 5. Decompress the data
+    std::vector<uint8_t> decompressedData = decompress_buffer(compressedData);
+
+    // 6. Find the null separator between header and content
+    // Format: "blob <size>\0<content>"
+    auto nullTerminator = std::find(decompressedData.begin(), decompressedData.end(), '\0');
+
+    if (nullTerminator != decompressedData.end())
+    {
+        // 7. Extract content (everything after the null byte)
+        // Convert the range [nullTerminator + 1, end] to a std::string
+        std::string content(nullTerminator + 1, decompressedData.end());
+
+        // Print content to stdout (mimicking 'git cat-file -p')
+        // std::cout << content << std::endl;
+
+        return content;
+    }
+    else
+    {
+        std::cerr << "Error: Invalid object format (no header separator found)." << std::endl;
+        return "";
+    }
+}
+
+std::string extractTreeHash(const std::string &commitData)
+{
+    std::istringstream iss(commitData);
+    std::string line;
+
+    while (std::getline(iss, line))
+    {
+        if (line.rfind("tree ", 0) == 0)
+        {
+            return line.substr(5); // everything after "tree "
+        }
+    }
+
+    throw std::runtime_error("No tree hash found in commit");
+}
+
+std::string hashFileInMemory(const std::string &filename)
+{
+    std::ifstream file(filename, std::ios::binary);
+    if (!file)
+        throw std::runtime_error("Cannot open file");
+
+    std::vector<uint8_t> data{
+        std::istreambuf_iterator<char>(file),
+        std::istreambuf_iterator<char>()};
+
+    auto blob = build_blob(data);
+    return sha1(blob);
+}
+std::map<std::string, std::string> buildWorkingTree()
+{
+    std::map<std::string, std::string> wt;
+    auto ignores = loadJitIgnore();
+
+    for (auto &p : std::filesystem::recursive_directory_iterator("."))
+    {
+        if (!p.is_regular_file())
+            continue;
+
+        auto rel = std::filesystem::relative(p.path(), ".");
+        std::string relPath = rel.string();
+
+        if (relPath.rfind(".jit", 0) == 0 ||
+            relPath.rfind(".git", 0) == 0)
+            continue;
+
+        // apply .jitignore
+        bool ignored = false;
+        for (auto &rule : ignores)
+        {
+            if (relPath.rfind(rule, 0) == 0)
+            {
+                ignored = true;
+                break;
+            }
+        }
+        if (ignored)
+            continue;
+
+        std::string hash = hashFileInMemory(relPath);
+        wt[relPath] = hash;
+    }
+
+    return wt;
+}
+
+bool status()
+{
+    try
+    {
+        std::string commitHash = returnCommitHash();
+        std::string treeHash = get_tree_from_commit(commitHash);
+
+        auto entries = parse_tree(treeHash);
+        std::map<std::string, std::string> head;
+
+        for (auto &e : entries)
+            head[e.name] = e.hash;
+
+        auto working = buildWorkingTree();
+
+        for (auto &[path, h] : head)
+        {
+            if (!working.count(path))
+                std::cout << "deleted: " << path << "\n";
+            else if (working[path] != h)
+                std::cout << "modified: " << path << "\n";
+        }
+
+        for (auto &[path, h] : working)
+        {
+            if (!head.count(path))
+                std::cout << "untracked: " << path << "\n";
+        }
 
         return true;
     }
@@ -1019,17 +1256,3 @@ bool checkout_jit(std::string commit_hash)
         return false;
     }
 }
-
-// bool featureFunction(){                            //Template
-//     try
-//     {
-//        std::cout<<"writing tree"<<std::endl;
-//        return true;
-//     }
-//     catch(const std::exception& e)
-//     {
-//         std::cerr << e.what() << '\n';
-//         return false;
-//     }
-
-// }
